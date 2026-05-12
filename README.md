@@ -77,4 +77,4 @@ Full list: [Whisper supported languages](https://platform.openai.com/docs/guides
 
 ## License
 
-MIT
+GPL-3.0 — You may use and modify this freely, but derivative works must also be open source under the same license.
