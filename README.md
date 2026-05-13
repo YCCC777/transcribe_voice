@@ -7,9 +7,10 @@ Handles large files automatically — extracts audio with ffmpeg, splits into se
 ## Features
 
 - **Free to use** — Groq Whisper API has a generous free tier
+- **OpenAI fallback** — automatically switches to OpenAI Whisper when Groq hits rate limits
+- **Auto language detection** — no need to specify language; force it with `--lang` if needed
 - **Large file support** — files over 23MB are auto-compressed and split into segments
 - **Multi-format** — mp3, mp4, m4a, wav, webm, ogg, mpeg
-- **Multilingual** — specify any language code (zh, en, ja, ko, ...)
 - **Batch or single file** — scan a whole directory or transcribe one file
 
 ## Requirements
@@ -27,7 +28,7 @@ cd transcribe_voice
 pip install -r requirements.txt
 
 cp .env.example .env
-# Edit .env and add your GROQ_API_KEY
+# Edit .env — GROQ_API_KEY is required, OPENAI_API_KEY is optional (fallback)
 ```
 
 ## Usage

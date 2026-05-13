@@ -1,21 +1,21 @@
 """
 transcribe.py — Audio to transcript using Groq Whisper API
+           with automatic OpenAI Whisper fallback
 
 Usage:
-    python transcribe.py                        # scan current directory
-    python transcribe.py --dir ./my_audio       # custom directory
-    python transcribe.py --dir ./audio --lang en  # English transcription
-    python transcribe.py --file recording.mp3   # single file
+    python transcribe.py                          # scan current dir, auto-detect language
+    python transcribe.py --dir ./my_audio         # custom directory
+    python transcribe.py --lang zh                # force Chinese
+    python transcribe.py --file recording.mp3     # single file
 
 Requirements:
-    pip install groq python-dotenv
-    ffmpeg installed and in PATH (for large files)
+    pip install -r requirements.txt
+    ffmpeg installed and in PATH (for large files > 23MB)
 
 Setup:
-    Create a .env file with:
-        GROQ_API_KEY=your_key_here
-
-    Get a free API key at: https://console.groq.com
+    Create a .env file:
+        GROQ_API_KEY=your_groq_key        # required — free at console.groq.com
+        OPENAI_API_KEY=your_openai_key    # optional — fallback when Groq fails (rate limit etc.)
 """
 
 import os
@@ -26,6 +26,7 @@ import tempfile
 import argparse
 from pathlib import Path
 from groq import Groq
+from openai import OpenAI
 from dotenv import load_dotenv
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -33,11 +34,12 @@ sys.stdout.reconfigure(encoding="utf-8")
 load_dotenv()
 
 AUDIO_EXT = {".mp3", ".mp4", ".m4a", ".wav", ".webm", ".ogg", ".mpeg"}
-MAX_SIZE_MB = 23        # Groq limit is 25MB, 2MB buffer
+MAX_SIZE_MB = 23        # API limit is 25MB, 2MB buffer
 SEGMENT_SECONDS = 600   # 10 min per segment (~4.7MB at 64kbps, safe)
+PROMPT = "This is a lecture or course recording. Please transcribe accurately."
 
 
-def get_client():
+def get_groq_client() -> Groq:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         print("Error: GROQ_API_KEY not found.")
@@ -45,6 +47,13 @@ def get_client():
         print("Get a free key at: https://console.groq.com")
         sys.exit(1)
     return Groq(api_key=api_key)
+
+
+def get_openai_client() -> OpenAI | None:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return None
+    return OpenAI(api_key=api_key)
 
 
 def extract_audio(input_path: Path, output_path: Path) -> bool:
@@ -81,23 +90,55 @@ def split_audio(input_path: Path, output_dir: Path) -> list:
     return sorted(output_dir.glob("seg_*.mp3"))
 
 
-def transcribe_single(client: Groq, audio_path: Path, lang: str) -> str | None:
-    """Send a single audio file to Groq Whisper API"""
+def transcribe_single(
+    groq_client: Groq,
+    openai_client: OpenAI | None,
+    audio_path: Path,
+    lang: str,
+) -> str | None:
+    """Transcribe via Groq, fall back to OpenAI on any error."""
+    lang_arg = {"language": lang} if lang and lang != "auto" else {}
+
+    # Primary: Groq
     try:
         with open(audio_path, "rb") as f:
-            result = client.audio.transcriptions.create(
+            result = groq_client.audio.transcriptions.create(
                 file=(audio_path.name, f.read()),
                 model="whisper-large-v3-turbo",
-                language=lang,
-                response_format="text"
+                prompt=PROMPT,
+                response_format="text",
+                **lang_arg,
             )
         return result
     except Exception as e:
-        print(f"  API error: {e}")
+        print(f"  Groq failed ({type(e).__name__}), trying OpenAI fallback...")
+
+    # Fallback: OpenAI
+    if openai_client is None:
+        print("  No OPENAI_API_KEY set — cannot fallback")
+        return None
+    try:
+        with open(audio_path, "rb") as f:
+            result = openai_client.audio.transcriptions.create(
+                model="whisper-1",
+                file=(audio_path.name, f.read()),
+                prompt=PROMPT,
+                **lang_arg,
+            )
+        print("  OpenAI fallback succeeded")
+        return result.text
+    except Exception as e:
+        print(f"  OpenAI also failed: {e}")
         return None
 
 
-def process_file(client: Groq, audio_path: Path, output_dir: Path, lang: str) -> bool:
+def process_file(
+    groq_client: Groq,
+    openai_client: OpenAI | None,
+    audio_path: Path,
+    output_dir: Path,
+    lang: str,
+) -> bool:
     """Transcribe one audio file, save .txt to output_dir"""
     size_mb = audio_path.stat().st_size / 1024 / 1024
     print(f"Processing: {audio_path.name} ({size_mb:.0f} MB)")
@@ -107,15 +148,15 @@ def process_file(client: Groq, audio_path: Path, output_dir: Path, lang: str) ->
         texts = []
 
         if size_mb <= MAX_SIZE_MB:
-            text = transcribe_single(client, audio_path, lang)
+            text = transcribe_single(groq_client, openai_client, audio_path, lang)
             if text:
                 texts.append(text)
         else:
-            print(f"  Large file, extracting audio...")
+            print("  Large file, extracting audio...")
             compressed = tmp_dir / "audio.mp3"
 
             if not extract_audio(audio_path, compressed):
-                print(f"  Failed to extract audio, skipping")
+                print("  Failed to extract audio, skipping")
                 return False
 
             compressed_mb = compressed.stat().st_size / 1024 / 1024
@@ -130,7 +171,7 @@ def process_file(client: Groq, audio_path: Path, output_dir: Path, lang: str) ->
 
             for i, seg in enumerate(segments, 1):
                 print(f"  Transcribing segment {i}/{len(segments)}...")
-                text = transcribe_single(client, seg, lang)
+                text = transcribe_single(groq_client, openai_client, seg, lang)
                 if text:
                     texts.append(text)
                 else:
@@ -149,19 +190,23 @@ def process_file(client: Groq, audio_path: Path, output_dir: Path, lang: str) ->
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Transcribe audio files using Groq Whisper API"
+        description="Transcribe audio files — Groq Whisper with OpenAI fallback"
     )
     parser.add_argument("--dir", type=Path, default=Path("."),
                         help="Directory to scan for audio files (default: current dir)")
     parser.add_argument("--file", type=Path, default=None,
                         help="Transcribe a single file")
-    parser.add_argument("--lang", default="zh",
-                        help="Language code (default: zh). Examples: en, ja, ko")
+    parser.add_argument("--lang", default="auto",
+                        help="Language code (default: auto-detect). Examples: zh, en, ja")
     parser.add_argument("--out", type=Path, default=None,
                         help="Output directory for .txt files (default: same as input)")
     args = parser.parse_args()
 
-    client = get_client()
+    groq_client = get_groq_client()
+    openai_client = get_openai_client()
+
+    if openai_client:
+        print("OpenAI fallback ready")
 
     if args.file:
         audio_path = args.file.resolve()
@@ -170,7 +215,7 @@ def main():
             sys.exit(1)
         out_dir = args.out or audio_path.parent
         out_dir.mkdir(exist_ok=True)
-        process_file(client, audio_path, out_dir, args.lang)
+        process_file(groq_client, openai_client, audio_path, out_dir, args.lang)
         return
 
     scan_dir = args.dir.resolve()
@@ -190,7 +235,7 @@ def main():
     success = 0
 
     for audio_path in audio_files:
-        ok = process_file(client, audio_path, out_dir, args.lang)
+        ok = process_file(groq_client, openai_client, audio_path, out_dir, args.lang)
         if ok:
             shutil.move(str(audio_path), str(done_dir / audio_path.name))
             success += 1
